@@ -51,7 +51,7 @@ static bool in_range(double value, double minimum, double maximum)
     return value >= minimum && value <= maximum;
 }
 
-const char *filter_config_validate(const struct filter_config *config)
+const char *filter_config_problem(const struct filter_config *config)
 {
     if (!in_range(config->deadzone_percent, 0.0, 99.0)) {
         return "deadzone must be between 0 and 99 percent";
@@ -90,8 +90,6 @@ void axis_filter_init(struct axis_filter *filter,
                       const struct filter_config *config)
 {
     memset(filter, 0, sizeof(*filter));
-    filter->minimum = minimum;
-    filter->maximum = maximum;
     filter->center = (int)(((int64_t)minimum + (int64_t)maximum + 1) / 2);
 
     int negative_radius = filter->center - minimum;
@@ -152,6 +150,8 @@ struct filter_result axis_filter_input(struct axis_filter *filter,
         filter->last_nonzero_input_ns = now_ns;
     }
 
+    bool too_far_for_a_rebound = magnitude >= filter->snap_commit_threshold;
+
     if (filter->snap_active) {
         if (sign == 0) {
             filter->snap_active = false;
@@ -162,11 +162,7 @@ struct filter_result axis_filter_input(struct axis_filter *filter,
             return result;
         }
 
-        /*
-         * A rebound never reaches the commit threshold, so a large deflection
-         * in either direction is deliberate and passes immediately.
-         */
-        if (magnitude >= filter->snap_commit_threshold) {
+        if (too_far_for_a_rebound) {
             filter->snap_active = false;
             filter->snap_committed++;
             filter->stable_sign = sign;
@@ -214,8 +210,7 @@ struct filter_result axis_filter_input(struct axis_filter *filter,
         abs(centered - crossing_reference_centered) >=
             filter->crossing_delta_threshold;
 
-    if (opposite && was_strong && crossed_fast &&
-        magnitude < filter->snap_commit_threshold) {
+    if (opposite && was_strong && crossed_fast && !too_far_for_a_rebound) {
         filter->snap_active = true;
         filter->snap_oscillated = false;
         filter->snap_origin_sign = filter->stable_sign;
@@ -229,8 +224,7 @@ struct filter_result axis_filter_input(struct axis_filter *filter,
         return result;
     }
 
-    if (opposite && was_strong && crossed_fast &&
-        magnitude >= filter->snap_commit_threshold) {
+    if (opposite && was_strong && crossed_fast && too_far_for_a_rebound) {
         filter->stable_sign = sign;
         filter->peak_magnitude = magnitude;
         filter->neutral_since_ns = 0;
@@ -239,7 +233,6 @@ struct filter_result axis_filter_input(struct axis_filter *filter,
 
     if (opposite && was_strong && neutral_was_brief) {
         filter->gate_active = true;
-        filter->candidate_sign = sign;
         filter->gate_deadline_ns = now_ns + filter->gate_ns;
         filter->gates_started++;
 

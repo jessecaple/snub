@@ -17,8 +17,6 @@ struct filter_config {
 };
 
 struct axis_filter {
-    int minimum;
-    int maximum;
     int center;
     int deadzone;
     int strong_threshold;
@@ -43,7 +41,6 @@ struct axis_filter {
     uint64_t neutral_since_ns;
 
     bool gate_active;
-    int candidate_sign;
     uint64_t gate_deadline_ns;
     uint64_t gates_started;
     uint64_t gates_discarded;
@@ -71,8 +68,7 @@ struct filter_result {
 
 void filter_config_defaults(struct filter_config *config);
 
-/* Returns NULL when valid, otherwise a description of the problem. */
-const char *filter_config_validate(const struct filter_config *config);
+const char *filter_config_problem(const struct filter_config *config);
 
 void axis_filter_init(struct axis_filter *filter,
                       int minimum,

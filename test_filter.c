@@ -184,18 +184,18 @@ static void test_config_validation(void)
 {
     struct filter_config config;
     filter_config_defaults(&config);
-    assert(filter_config_validate(&config) == NULL);
+    assert(filter_config_problem(&config) == NULL);
 
     config.deadzone_percent = 75.0;
-    assert(filter_config_validate(&config) != NULL);
+    assert(filter_config_problem(&config) != NULL);
 
     filter_config_defaults(&config);
     config.snap_partial_ms = 200.0;
-    assert(filter_config_validate(&config) != NULL);
+    assert(filter_config_problem(&config) != NULL);
 
     filter_config_defaults(&config);
     config.gate_ms = -1.0;
-    assert(filter_config_validate(&config) != NULL);
+    assert(filter_config_problem(&config) != NULL);
 }
 
 int main(void)
