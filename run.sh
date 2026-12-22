@@ -4,8 +4,6 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config_file=${SNUB_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/snub/snub.conf}
 
-# Maps each config key to its snub option. Environment variables with the same
-# names override the config file.
 declare -A option_for=(
     [DEADZONE_PERCENT]=--deadzone-percent
     [STRONG_PERCENT]=--strong-percent
@@ -87,7 +85,6 @@ for key in "${!option_for[@]}"; do
     fi
 done
 
-# Log filter decisions when run from a terminal unless VERBOSE says otherwise.
 verbose=${setting[VERBOSE]:-}
 if [[ -z "$verbose" ]]; then
     [[ -t 2 ]] && verbose=1 || verbose=0

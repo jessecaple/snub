@@ -25,10 +25,6 @@
 #define SET_BIT(bit, array) (array[(bit) / BITS_PER_LONG] |= 1UL << ((bit) % BITS_PER_LONG))
 #define CLEAR_BIT(bit, array) (array[(bit) / BITS_PER_LONG] &= ~(1UL << ((bit) % BITS_PER_LONG)))
 
-/*
- * Steam and SDL identify controllers partly by name, so keep this stable to
- * preserve existing per-controller settings.
- */
 #define VIRTUAL_DEVICE_NAME "Filtered Xbox Elite Series 2"
 
 static volatile sig_atomic_t running = 1;
@@ -46,13 +42,6 @@ struct bridge {
     struct axis_filter y;
 };
 
-/*
- * The Bluetooth HID descriptor on this controller advertises a malformed
- * bitmap containing every keyboard key.  Copying those capabilities makes
- * udev classify the virtual device as a keyboard instead of a joystick.
- * Linux reserves codes from BTN_MISC upward for buttons; the Elite 2's real
- * controls (including its paddles) are all in that range.
- */
 static bool is_controller_button(uint16_t code)
 {
     return code >= BTN_MISC;
@@ -62,6 +51,24 @@ static void stop_running(int signal_number)
 {
     (void)signal_number;
     running = 0;
+}
+
+static sigset_t deliver_stop_signals_only_while_waiting(void)
+{
+    sigset_t stop_signals;
+    sigset_t wait_mask;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    sigprocmask(SIG_BLOCK, &stop_signals, &wait_mask);
+    sigdelset(&wait_mask, SIGINT);
+    sigdelset(&wait_mask, SIGTERM);
+
+    struct sigaction action = {.sa_handler = stop_running};
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    return wait_mask;
 }
 
 static uint64_t monotonic_ns(void)
@@ -74,7 +81,6 @@ static uint64_t monotonic_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* The filter measures elapsed time, so never let its clock run backwards. */
 static uint64_t advance_clock(struct bridge *bridge, uint64_t now_ns)
 {
     if (now_ns < bridge->last_ns) {
@@ -280,7 +286,6 @@ static int forward_event(struct bridge *bridge, const struct input_event *event)
     }
     if (event->type == EV_KEY) {
         if (!is_controller_button(event->code) || event->code > KEY_MAX) {
-            /* Ignore the malformed Bluetooth keyboard-key reports. */
             return 0;
         }
         if (event->value) {
@@ -295,12 +300,7 @@ static int forward_event(struct bridge *bridge, const struct input_event *event)
     return write_event(bridge->uinput_fd, event->type, event->code, event->value);
 }
 
-/*
- * After SYN_DROPPED the kernel has discarded events, so read the device's
- * current state and send whatever differs.  Otherwise a button release could
- * be lost and leave the button held on the virtual controller.
- */
-static int resync(struct bridge *bridge)
+static int resync_after_dropped_events(struct bridge *bridge)
 {
     unsigned long key_state[NBITS(KEY_MAX + 1)] = {0};
     if (ioctl(bridge->input_fd, EVIOCGKEY(sizeof(key_state)), key_state) < 0) {
@@ -373,7 +373,6 @@ static int run_ticks(struct bridge *bridge, uint64_t now_ns)
     return 0;
 }
 
-/* Returns 0 when stopped by a signal or disconnect, 1 on error. */
 static int run(struct bridge *bridge, const sigset_t *wait_mask)
 {
     bool dropping = false;
@@ -381,7 +380,7 @@ static int run(struct bridge *bridge, const sigset_t *wait_mask)
     while (running) {
         uint64_t now_ns = advance_clock(bridge, monotonic_ns());
         if (run_ticks(bridge, now_ns) < 0) {
-            return 1;
+            return EXIT_FAILURE;
         }
 
         struct timespec timeout;
@@ -401,14 +400,14 @@ static int run(struct bridge *bridge, const sigset_t *wait_mask)
                 continue;
             }
             perror("poll");
-            return 1;
+            return EXIT_FAILURE;
         }
         if (ready == 0) {
             continue;
         }
         if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) {
             fprintf(stderr, "Controller disconnected.\n");
-            return 0;
+            return EXIT_SUCCESS;
         }
 
         struct input_event events[64];
@@ -419,10 +418,10 @@ static int run(struct bridge *bridge, const sigset_t *wait_mask)
             }
             if (errno == ENODEV) {
                 fprintf(stderr, "Controller disconnected.\n");
-                return 0;
+                return EXIT_SUCCESS;
             }
             perror("read controller");
-            return 1;
+            return EXIT_FAILURE;
         }
 
         size_t count = (size_t)bytes / sizeof(events[0]);
@@ -432,8 +431,8 @@ static int run(struct bridge *bridge, const sigset_t *wait_mask)
             if (dropping) {
                 if (is_report) {
                     dropping = false;
-                    if (resync(bridge) < 0) {
-                        return 1;
+                    if (resync_after_dropped_events(bridge) < 0) {
+                        return EXIT_FAILURE;
                     }
                 }
                 continue;
@@ -443,11 +442,11 @@ static int run(struct bridge *bridge, const sigset_t *wait_mask)
                 continue;
             }
             if (forward_event(bridge, event) < 0) {
-                return 1;
+                return EXIT_FAILURE;
             }
         }
     }
-    return 0;
+    return EXIT_SUCCESS;
 }
 
 static bool parse_number(const char *text, double *value)
@@ -549,7 +548,7 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
-    const char *problem = filter_config_validate(&config);
+    const char *problem = filter_config_problem(&config);
     if (problem) {
         fprintf(stderr, "%s: invalid settings: %s\n", argv[0], problem);
         return 2;
@@ -612,23 +611,7 @@ int main(int argc, char **argv)
     int clock_id = CLOCK_MONOTONIC;
     bridge.event_clock = ioctl(bridge.input_fd, EVIOCSCLOCKID, &clock_id) == 0;
 
-    /*
-     * Keep SIGINT and SIGTERM blocked except while waiting in ppoll, so a
-     * signal can't slip in between checking `running` and going to sleep.
-     */
-    sigset_t blocked;
-    sigset_t wait_mask;
-    sigemptyset(&blocked);
-    sigaddset(&blocked, SIGINT);
-    sigaddset(&blocked, SIGTERM);
-    sigprocmask(SIG_BLOCK, &blocked, &wait_mask);
-    sigdelset(&wait_mask, SIGINT);
-    sigdelset(&wait_mask, SIGTERM);
-
-    struct sigaction action = {.sa_handler = stop_running};
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
+    sigset_t wait_mask = deliver_stop_signals_only_while_waiting();
 
     fprintf(stderr,
             "Filtering %s as '" VIRTUAL_DEVICE_NAME "'\n"

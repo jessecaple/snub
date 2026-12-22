@@ -47,8 +47,7 @@ if [[ -n "$controller_uniq" ]]; then
     sed "s/@CONTROLLER_UNIQ@/$controller_uniq/g" \
         "$project_dir/72-snub.rules.in" > "$generated_rule"
 else
-    # Without an address, keep everything before the Bluetooth access rule.
-    sed '/^# Over Bluetooth/,$d' "$project_dir/72-snub.rules.in" \
+    sed '/@CONTROLLER_UNIQ@/d' "$project_dir/72-snub.rules.in" \
         > "$generated_rule"
 fi
 
