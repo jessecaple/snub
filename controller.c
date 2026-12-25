@@ -17,11 +17,15 @@
 #define INPUT_DIRECTORY "/dev/input"
 #define SYSFS_DIRECTORY "/sys/class/input"
 
+static bool is_bluetooth(const struct input_id *id)
+{
+    return id->vendor == 0x045e && id->bustype == BUS_BLUETOOTH && id->product == 0x0b22;
+}
+
 static bool is_supported(const struct input_id *id)
 {
-    return id->vendor == 0x045e &&
-        ((id->bustype == BUS_USB && id->product == 0x0b00) ||
-         (id->bustype == BUS_BLUETOOTH && id->product == 0x0b22));
+    return is_bluetooth(id) ||
+        (id->vendor == 0x045e && id->bustype == BUS_USB && id->product == 0x0b00);
 }
 
 static bool read_attribute(const char *event, const char *attribute,
@@ -53,7 +57,7 @@ static bool read_id(const char *event, const char *attribute, __u16 *value)
     return true;
 }
 
-static bool find_event(char *event, size_t size)
+static bool find_event(bool (*matches)(const struct input_id *), char *event, size_t size)
 {
     DIR *directory = opendir(SYSFS_DIRECTORY);
     if (directory == NULL) {
@@ -68,7 +72,7 @@ static bool find_event(char *event, size_t size)
             read_id(entry->d_name, "id/vendor", &id.vendor) &&
             read_id(entry->d_name, "id/product", &id.product) &&
             read_id(entry->d_name, "id/bustype", &id.bustype) &&
-            is_supported(&id);
+            matches(&id);
         if (found) {
             strcpy(event, entry->d_name);
         }
@@ -136,7 +140,7 @@ int controller_find(char *path, size_t size, bool wait)
     bool denied = false;
     for (;;) {
         char event[NAME_MAX + 1];
-        if (find_event(event, sizeof(event))) {
+        if (find_event(is_supported, event, sizeof(event))) {
             snprintf(path, size, INPUT_DIRECTORY "/%s", event);
             if (!wait || access(path, R_OK) == 0) {
                 fd = controller_open(path);
@@ -167,8 +171,8 @@ bool controller_print_bluetooth_address(void)
 {
     char event[NAME_MAX + 1];
     char address[32];
-    if (!find_event(event, sizeof(event)) ||
-        !read_attribute(event, "uniq", address, sizeof(address))) {
+    if (!find_event(is_bluetooth, event, sizeof(event)) ||
+        !read_attribute(event, "uniq", address, sizeof(address)) || *address == '\0') {
         return false;
     }
     puts(address);

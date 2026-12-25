@@ -168,7 +168,7 @@ static struct filter_result pass(struct axis_filter *filter, uint64_t now_ns)
         return result;
     }
 
-    if (filter->peak_magnitude >= filter->strong_threshold) {
+    if (filter->stable_sign != 0 && filter->peak_magnitude >= filter->strong_threshold) {
         bool neutral_was_brief = filter->neutral_since_ns == 0 ||
             now_ns - filter->neutral_since_ns < filter->neutral_reset_ns;
         if (crossed_center_fast(filter, now_ns)) {

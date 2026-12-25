@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -113,7 +114,9 @@ int main(void)
     pid_t snub = fork();
     assert(snub >= 0);
     if (snub == 0) {
-        execl("./snub", "snub", "--wait", (char *)NULL);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        char *environment[] = {"SNUB_CONFIG=/dev/null", NULL};
+        execle("./snub", "snub", "--wait", (char *)NULL, environment);
         _exit(127);
     }
     sleep_ms(200);

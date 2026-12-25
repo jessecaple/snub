@@ -40,6 +40,7 @@ fi
 
 install -d -m 0755 "$runtime_dir" "$unit_dir"
 install -m 0755 "$project_dir/snub" "$runtime_dir/snub"
+rm -f -- "$runtime_dir/run.sh"
 if [[ ! -e "$config_dir/snub.conf" ]]; then
     install -d -m 0755 "$config_dir"
     install -m 0644 "$project_dir/snub.conf" "$config_dir/snub.conf"

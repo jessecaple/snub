@@ -27,6 +27,16 @@ static void usage(FILE *stream, const char *program)
 
 int main(int argc, char **argv)
 {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            usage(stdout, argv[0]);
+            return 0;
+        }
+        if (strcmp(argv[i], "--bluetooth-address") == 0) {
+            return controller_print_bluetooth_address() ? 0 : 1;
+        }
+    }
+
     struct settings settings;
     if (!settings_load(&settings)) {
         return 2;
@@ -36,13 +46,6 @@ int main(int argc, char **argv)
     char path[PATH_MAX] = "";
     for (int i = 1; i < argc; i++) {
         const char *argument = argv[i];
-        if (strcmp(argument, "--help") == 0 || strcmp(argument, "-h") == 0) {
-            usage(stdout, argv[0]);
-            return 0;
-        }
-        if (strcmp(argument, "--bluetooth-address") == 0) {
-            return controller_print_bluetooth_address() ? 0 : 1;
-        }
         if (strcmp(argument, "--wait") == 0) {
             wait = true;
         } else if (strcmp(argument, "--verbose") == 0 || strcmp(argument, "-v") == 0) {
