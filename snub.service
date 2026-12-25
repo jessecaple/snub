@@ -4,8 +4,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=WAIT_FOR_DEVICE=1
-ExecStart=%h/.local/libexec/snub/run.sh
+ExecStart=%h/.local/libexec/snub/snub --wait
 Restart=always
 RestartSec=2
 TimeoutStopSec=3

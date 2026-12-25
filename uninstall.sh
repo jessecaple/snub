@@ -9,7 +9,7 @@ systemctl --user disable --now "$unit" 2>/dev/null || true
 rm -f -- "$HOME/.config/systemd/user/$unit"
 systemctl --user daemon-reload
 
-rm -f -- "$runtime_dir/run.sh" "$runtime_dir/snub"
+rm -f -- "$runtime_dir/snub"
 rmdir -- "$runtime_dir" 2>/dev/null || true
 
 echo "Removing the udev rule (sudo required)..."

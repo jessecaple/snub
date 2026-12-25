@@ -23,13 +23,13 @@ static void test_normal_input(void)
     init_filter(&filter, -32768, 32767, 0, 4.0);
 
     struct filter_result result = axis_filter_input(&filter, -32767, MS(1));
-    assert(result.emit && result.value == -32767 && !result.gate_started);
+    assert(result.emit && result.value == -32767 && result.event != FILTER_GATE_STARTED);
 
     result = axis_filter_input(&filter, 0, MS(20));
     assert(result.emit && result.value == 0);
 
     result = axis_filter_input(&filter, 32767, MS(100));
-    assert(result.emit && result.value == 32767 && !result.gate_started);
+    assert(result.emit && result.value == 32767 && result.event != FILTER_GATE_STARTED);
 }
 
 static void test_short_snapback_is_discarded(void)
@@ -39,11 +39,12 @@ static void test_short_snapback_is_discarded(void)
 
     axis_filter_input(&filter, -32767, MS(1));
     struct filter_result result = axis_filter_input(&filter, 21000, MS(10));
-    assert(result.emit && result.value == 0 && result.snap_started);
+    assert(result.emit && result.value == 0 && result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, 0, MS(18));
-    assert(!result.emit && result.snap_discarded);
-    assert(filter.snap_started == 1 && filter.snap_discarded == 1);
+    assert(!result.emit && result.event == FILTER_SNAP_DISCARDED);
+    assert(filter.event_counts[FILTER_SNAP_STARTED] == 1);
+    assert(filter.event_counts[FILTER_SNAP_DISCARDED] == 1);
 }
 
 static void test_slow_intentional_reversal_commits_after_one_frame(void)
@@ -53,19 +54,19 @@ static void test_slow_intentional_reversal_commits_after_one_frame(void)
 
     axis_filter_input(&filter, -32767, MS(1));
     struct filter_result result = axis_filter_input(&filter, 32767, MS(40));
-    assert(result.emit && result.value == 0 && result.gate_started);
+    assert(result.emit && result.value == 0 && result.event == FILTER_GATE_STARTED);
 
     result = axis_filter_tick(&filter, MS(52));
-    assert(!result.emit && !result.gate_committed);
+    assert(!result.emit && result.event != FILTER_GATE_COMMITTED);
     result = axis_filter_tick(&filter, MS(53));
-    assert(result.emit && result.value == 32767 && result.gate_committed);
+    assert(result.emit && result.value == 32767 && result.event == FILTER_GATE_COMMITTED);
 }
 
 static void test_center_deadzone(void)
 {
     struct axis_filter filter;
     init_filter(&filter, -32768, 32767, 913, 4.0);
-    assert(filter.output_value == 0);
+    assert(filter.output_offset == 0);
 
     struct filter_result result = axis_filter_input(&filter, 1200, MS(1));
     assert(!result.emit);
@@ -83,7 +84,7 @@ static void test_measured_ballistic_snapback_is_discarded(void)
     axis_filter_input(&filter, -5924, MS(17));
 
     struct filter_result result = axis_filter_input(&filter, 16416, MS(25));
-    assert(result.emit && result.value == 0 && result.snap_started);
+    assert(result.emit && result.value == 0 && result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, 20808, MS(33));
     assert(!result.emit);
@@ -92,8 +93,9 @@ static void test_measured_ballistic_snapback_is_discarded(void)
     result = axis_filter_input(&filter, -8325, MS(49));
     assert(!result.emit);
     result = axis_filter_input(&filter, 500, MS(81));
-    assert(!result.emit && result.snap_discarded);
-    assert(filter.snap_started == 1 && filter.snap_discarded == 1);
+    assert(!result.emit && result.event == FILTER_SNAP_DISCARDED);
+    assert(filter.event_counts[FILTER_SNAP_STARTED] == 1);
+    assert(filter.event_counts[FILTER_SNAP_DISCARDED] == 1);
 }
 
 static void test_measured_ballistic_snapback_is_discarded_when_mirrored(void)
@@ -106,7 +108,7 @@ static void test_measured_ballistic_snapback_is_discarded_when_mirrored(void)
     axis_filter_input(&filter, 5924, MS(17));
 
     struct filter_result result = axis_filter_input(&filter, -16416, MS(25));
-    assert(result.emit && result.value == 0 && result.snap_started);
+    assert(result.emit && result.value == 0 && result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, -20808, MS(33));
     assert(!result.emit);
@@ -115,8 +117,9 @@ static void test_measured_ballistic_snapback_is_discarded_when_mirrored(void)
     result = axis_filter_input(&filter, 8325, MS(49));
     assert(!result.emit);
     result = axis_filter_input(&filter, -500, MS(81));
-    assert(!result.emit && result.snap_discarded);
-    assert(filter.snap_started == 1 && filter.snap_discarded == 1);
+    assert(!result.emit && result.event == FILTER_SNAP_DISCARDED);
+    assert(filter.event_counts[FILTER_SNAP_STARTED] == 1);
+    assert(filter.event_counts[FILTER_SNAP_DISCARDED] == 1);
 }
 
 static void test_strong_intentional_reversal_passes_without_software_wait(void)
@@ -127,10 +130,10 @@ static void test_strong_intentional_reversal_passes_without_software_wait(void)
     axis_filter_input(&filter, -32767, MS(1));
     axis_filter_input(&filter, -5000, MS(9));
     struct filter_result result = axis_filter_input(&filter, 16000, MS(17));
-    assert(result.emit && result.value == 0 && result.snap_started);
+    assert(result.emit && result.value == 0 && result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, 30000, MS(25));
-    assert(result.emit && result.value == 30000 && result.snap_committed);
+    assert(result.emit && result.value == 30000 && result.event == FILTER_SNAP_COMMITTED);
 }
 
 static void test_ballistic_crossing_through_deadzone_keeps_history(void)
@@ -143,11 +146,11 @@ static void test_ballistic_crossing_through_deadzone_keeps_history(void)
     axis_filter_input(&filter, -1000, MS(17));
 
     struct filter_result result = axis_filter_input(&filter, 9000, MS(25));
-    assert(result.snap_started);
+    assert(result.event == FILTER_SNAP_STARTED);
     assert(!result.emit);
 
     result = axis_filter_input(&filter, 0, MS(41));
-    assert(result.snap_discarded);
+    assert(result.event == FILTER_SNAP_DISCARDED);
     assert(!result.emit);
 }
 
@@ -159,25 +162,25 @@ static void test_strong_return_to_origin_passes_without_software_wait(void)
     axis_filter_input(&filter, -32767, MS(1));
     axis_filter_input(&filter, -5000, MS(9));
     struct filter_result result = axis_filter_input(&filter, 16000, MS(17));
-    assert(result.snap_started);
+    assert(result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, -30000, MS(25));
-    assert(result.emit && result.value == -30000 && result.snap_committed);
+    assert(result.emit && result.value == -30000 && result.event == FILTER_SNAP_COMMITTED);
 }
 
 static void test_bluetooth_axis_range(void)
 {
     struct axis_filter filter;
     init_filter(&filter, 0, 65535, 32768, 6.0);
-    assert(filter.center == 32768 && filter.output_value == 32768);
+    assert(filter.center == 32768 && filter.output_offset == 0);
 
     axis_filter_input(&filter, 0, MS(1));
     axis_filter_input(&filter, 27000, MS(9));
     struct filter_result result = axis_filter_input(&filter, 49000, MS(17));
-    assert(result.emit && result.value == 32768 && result.snap_started);
+    assert(result.emit && result.value == 32768 && result.event == FILTER_SNAP_STARTED);
 
     result = axis_filter_input(&filter, 32800, MS(25));
-    assert(!result.emit && result.snap_discarded);
+    assert(!result.emit && result.event == FILTER_SNAP_DISCARDED);
 }
 
 static void test_config_validation(void)

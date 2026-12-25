@@ -1,3 +1,4 @@
 *.o
 /snub
 /test-filter
+/test-bridge

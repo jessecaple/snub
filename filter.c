@@ -8,29 +8,43 @@ static int sign_of(int value)
     return (value > 0) - (value < 0);
 }
 
-static int magnitude_from_center(const struct axis_filter *filter, int value)
+static int offset_from_center(const struct axis_filter *filter, int raw_value)
 {
-    return abs(value - filter->center);
+    int offset = raw_value - filter->center;
+    return abs(offset) <= filter->deadzone ? 0 : offset;
 }
 
-static int filtered_value(const struct axis_filter *filter, int raw_value)
+static struct filter_result output(struct axis_filter *filter,
+                                   int offset,
+                                   enum filter_event event)
 {
-    if (magnitude_from_center(filter, raw_value) <= filter->deadzone) {
-        return filter->center;
-    }
-    return raw_value;
-}
-
-static struct filter_result emit_if_changed(struct axis_filter *filter,
-                                            int value)
-{
-    struct filter_result result = {0};
-    if (value != filter->output_value) {
-        filter->output_value = value;
-        result.emit = true;
-        result.value = value;
-    }
+    struct filter_result result = {
+        .emit = offset != filter->output_offset,
+        .value = filter->center + offset,
+        .event = event,
+    };
+    filter->output_offset = offset;
+    filter->event_counts[event]++;
     return result;
+}
+
+static struct filter_result accept_direction(struct axis_filter *filter,
+                                             enum filter_event event)
+{
+    filter->phase = FILTER_PASSING;
+    filter->stable_sign = sign_of(filter->offset);
+    filter->peak_magnitude = abs(filter->offset);
+    filter->neutral_since_ns = 0;
+    return output(filter, filter->offset, event);
+}
+
+static struct filter_result discard_hold(struct axis_filter *filter,
+                                         uint64_t now_ns,
+                                         enum filter_event event)
+{
+    filter->phase = FILTER_PASSING;
+    filter->neutral_since_ns = now_ns;
+    return output(filter, 0, event);
 }
 
 void filter_config_defaults(struct filter_config *config)
@@ -98,222 +112,130 @@ void axis_filter_init(struct axis_filter *filter,
 
     filter->deadzone = (int)(radius * config->deadzone_percent / 100.0);
     filter->strong_threshold = (int)(radius * config->strong_percent / 100.0);
-    filter->crossing_delta_threshold =
-        (int)(radius * config->crossing_percent / 100.0);
-    filter->snap_commit_threshold = (int)(radius * config->commit_percent / 100.0);
+    filter->crossing_threshold = (int)(radius * config->crossing_percent / 100.0);
+    filter->commit_threshold = (int)(radius * config->commit_percent / 100.0);
     filter->gate_ns = ms_to_ns(config->gate_ms);
     filter->crossing_window_ns = ms_to_ns(config->crossing_window_ms);
     filter->neutral_reset_ns = ms_to_ns(config->neutral_reset_ms);
     filter->snap_partial_ns = ms_to_ns(config->snap_partial_ms);
     filter->snap_hard_ns = ms_to_ns(config->snap_hard_ms);
 
-    filter->raw_value = initial_value;
-    filter->last_input_value = initial_value;
-    filter->output_value = filtered_value(filter, initial_value);
-    int centered = filter->output_value - filter->center;
-    filter->stable_sign = sign_of(centered);
-    filter->peak_magnitude = abs(centered);
-    if (filter->stable_sign != 0) {
-        filter->last_nonzero_input_value = initial_value;
+    filter->offset = offset_from_center(filter, initial_value);
+    filter->output_offset = filter->offset;
+    filter->stable_sign = sign_of(filter->offset);
+    filter->peak_magnitude = abs(filter->offset);
+}
+
+static bool crossed_center_fast(const struct axis_filter *filter, uint64_t now_ns)
+{
+    return filter->last_pushed_ns != 0 &&
+        sign_of(filter->offset) != sign_of(filter->last_pushed_offset) &&
+        now_ns - filter->last_pushed_ns <= filter->crossing_window_ns &&
+        abs(filter->offset - filter->last_pushed_offset) >=
+            filter->crossing_threshold;
+}
+
+static struct filter_result start_snap(struct axis_filter *filter, uint64_t now_ns)
+{
+    filter->phase = FILTER_SNAPPING;
+    filter->snap_origin_sign = filter->stable_sign;
+    filter->hold_deadline_ns = now_ns + filter->snap_partial_ns;
+    filter->snap_hard_deadline_ns = now_ns + filter->snap_hard_ns;
+    return output(filter, 0, FILTER_SNAP_STARTED);
+}
+
+static struct filter_result start_gate(struct axis_filter *filter, uint64_t now_ns)
+{
+    filter->phase = FILTER_GATED;
+    filter->hold_deadline_ns = now_ns + filter->gate_ns;
+    return output(filter, 0, FILTER_GATE_STARTED);
+}
+
+static struct filter_result pass(struct axis_filter *filter, uint64_t now_ns)
+{
+    if (filter->offset == 0) {
+        if (filter->neutral_since_ns == 0) {
+            filter->neutral_since_ns = now_ns;
+        }
+        return output(filter, 0, FILTER_NO_EVENT);
     }
+
+    int magnitude = abs(filter->offset);
+    if (filter->stable_sign == sign_of(filter->offset)) {
+        int peak = filter->peak_magnitude;
+        struct filter_result result = accept_direction(filter, FILTER_NO_EVENT);
+        filter->peak_magnitude = magnitude > peak ? magnitude : peak;
+        return result;
+    }
+
+    if (filter->peak_magnitude >= filter->strong_threshold) {
+        bool neutral_was_brief = filter->neutral_since_ns == 0 ||
+            now_ns - filter->neutral_since_ns < filter->neutral_reset_ns;
+        if (crossed_center_fast(filter, now_ns)) {
+            if (magnitude < filter->commit_threshold) {
+                return start_snap(filter, now_ns);
+            }
+        } else if (neutral_was_brief) {
+            return start_gate(filter, now_ns);
+        }
+    }
+    return accept_direction(filter, FILTER_NO_EVENT);
+}
+
+static struct filter_result suppress_snap(struct axis_filter *filter, uint64_t now_ns)
+{
+    if (filter->offset == 0) {
+        return discard_hold(filter, now_ns, FILTER_SNAP_DISCARDED);
+    }
+    if (abs(filter->offset) >= filter->commit_threshold) {
+        return accept_direction(filter, FILTER_SNAP_COMMITTED);
+    }
+    if (sign_of(filter->offset) == filter->snap_origin_sign) {
+        filter->hold_deadline_ns = filter->snap_hard_deadline_ns;
+    }
+    return output(filter, 0, FILTER_NO_EVENT);
 }
 
 struct filter_result axis_filter_input(struct axis_filter *filter,
                                        int raw_value,
                                        uint64_t now_ns)
 {
-    int previous_value = filtered_value(filter, filter->last_input_value);
-    int previous_centered = previous_value - filter->center;
-    int previous_sign = sign_of(previous_centered);
-    int crossing_reference_value = previous_value;
-    uint64_t crossing_reference_ns = filter->last_input_ns;
-    if (previous_sign == 0 && filter->last_nonzero_input_ns != 0) {
-        crossing_reference_value = filtered_value(
-            filter, filter->last_nonzero_input_value);
-        crossing_reference_ns = filter->last_nonzero_input_ns;
-    }
-    int crossing_reference_centered = crossing_reference_value - filter->center;
-    int crossing_reference_sign = sign_of(crossing_reference_centered);
-    uint64_t elapsed_ns = crossing_reference_ns == 0
-        ? UINT64_MAX
-        : now_ns - crossing_reference_ns;
+    filter->offset = offset_from_center(filter, raw_value);
 
-    filter->raw_value = raw_value;
-    filter->last_input_value = raw_value;
-    filter->last_input_ns = now_ns;
-    int value = filtered_value(filter, raw_value);
-    int centered = value - filter->center;
-    int sign = sign_of(centered);
-    int magnitude = abs(centered);
-    if (sign != 0) {
-        filter->last_nonzero_input_value = raw_value;
-        filter->last_nonzero_input_ns = now_ns;
-    }
-
-    bool too_far_for_a_rebound = magnitude >= filter->snap_commit_threshold;
-
-    if (filter->snap_active) {
-        if (sign == 0) {
-            filter->snap_active = false;
-            filter->snap_discarded++;
-            filter->neutral_since_ns = now_ns;
-            struct filter_result result = emit_if_changed(filter, filter->center);
-            result.snap_discarded = true;
-            return result;
+    struct filter_result result = {0};
+    switch (filter->phase) {
+    case FILTER_PASSING:
+        result = pass(filter, now_ns);
+        break;
+    case FILTER_GATED:
+        if (filter->offset == 0) {
+            result = discard_hold(filter, now_ns, FILTER_GATE_DISCARDED);
         }
-
-        if (too_far_for_a_rebound) {
-            filter->snap_active = false;
-            filter->snap_committed++;
-            filter->stable_sign = sign;
-            filter->peak_magnitude = magnitude;
-            filter->neutral_since_ns = 0;
-            struct filter_result result = emit_if_changed(filter, value);
-            result.snap_committed = true;
-            return result;
-        }
-
-        if (sign == filter->snap_origin_sign) {
-            filter->snap_oscillated = true;
-        }
-        return emit_if_changed(filter, filter->center);
+        break;
+    case FILTER_SNAPPING:
+        result = suppress_snap(filter, now_ns);
+        break;
     }
 
-    if (filter->gate_active) {
-        if (sign == 0) {
-            filter->gate_active = false;
-            filter->gates_discarded++;
-            struct filter_result result = emit_if_changed(filter, filter->center);
-            result.gate_discarded = true;
-            filter->neutral_since_ns = now_ns;
-            return result;
-        }
-
-        struct filter_result result = emit_if_changed(filter, filter->center);
-        return result;
+    if (filter->offset != 0) {
+        filter->last_pushed_offset = filter->offset;
+        filter->last_pushed_ns = now_ns;
     }
-
-    if (sign == 0) {
-        if (filter->neutral_since_ns == 0) {
-            filter->neutral_since_ns = now_ns;
-        }
-        return emit_if_changed(filter, filter->center);
-    }
-
-    bool neutral_was_brief = filter->neutral_since_ns == 0 ||
-        now_ns - filter->neutral_since_ns < filter->neutral_reset_ns;
-    bool opposite = filter->stable_sign != 0 && sign != filter->stable_sign;
-    bool was_strong = filter->peak_magnitude >= filter->strong_threshold;
-    bool crossed_fast = crossing_reference_sign != 0 &&
-        sign != crossing_reference_sign &&
-        elapsed_ns <= filter->crossing_window_ns &&
-        abs(centered - crossing_reference_centered) >=
-            filter->crossing_delta_threshold;
-
-    if (opposite && was_strong && crossed_fast && !too_far_for_a_rebound) {
-        filter->snap_active = true;
-        filter->snap_oscillated = false;
-        filter->snap_origin_sign = filter->stable_sign;
-        filter->snap_candidate_sign = sign;
-        filter->snap_partial_deadline_ns = now_ns + filter->snap_partial_ns;
-        filter->snap_hard_deadline_ns = now_ns + filter->snap_hard_ns;
-        filter->snap_started++;
-
-        struct filter_result result = emit_if_changed(filter, filter->center);
-        result.snap_started = true;
-        return result;
-    }
-
-    if (opposite && was_strong && crossed_fast && too_far_for_a_rebound) {
-        filter->stable_sign = sign;
-        filter->peak_magnitude = magnitude;
-        filter->neutral_since_ns = 0;
-        return emit_if_changed(filter, value);
-    }
-
-    if (opposite && was_strong && neutral_was_brief) {
-        filter->gate_active = true;
-        filter->gate_deadline_ns = now_ns + filter->gate_ns;
-        filter->gates_started++;
-
-        struct filter_result result = emit_if_changed(filter, filter->center);
-        result.gate_started = true;
-        return result;
-    }
-
-    if (filter->stable_sign == sign) {
-        if (magnitude > filter->peak_magnitude) {
-            filter->peak_magnitude = magnitude;
-        }
-    } else {
-        filter->stable_sign = sign;
-        filter->peak_magnitude = magnitude;
-    }
-    filter->neutral_since_ns = 0;
-    return emit_if_changed(filter, value);
+    return result;
 }
 
 struct filter_result axis_filter_tick(struct axis_filter *filter,
                                       uint64_t now_ns)
 {
-    struct filter_result result = {0};
-
-    if (filter->snap_active) {
-        int value = filtered_value(filter, filter->raw_value);
-        int centered = value - filter->center;
-        int sign = sign_of(centered);
-
-        bool partial_intentional = !filter->snap_oscillated &&
-            now_ns >= filter->snap_partial_deadline_ns &&
-            sign == filter->snap_candidate_sign;
-        bool hard_timeout = now_ns >= filter->snap_hard_deadline_ns;
-
-        if (partial_intentional || hard_timeout) {
-            filter->snap_active = false;
-            filter->snap_committed++;
-            filter->stable_sign = sign;
-            filter->peak_magnitude = abs(centered);
-            filter->neutral_since_ns = sign == 0 ? now_ns : 0;
-            result = emit_if_changed(filter, value);
-            result.snap_committed = true;
-            return result;
-        }
-
-        return result;
+    if (filter->phase == FILTER_PASSING || now_ns < filter->hold_deadline_ns) {
+        return (struct filter_result){0};
     }
-
-    if (!filter->gate_active || now_ns < filter->gate_deadline_ns) {
-        return result;
-    }
-
-    filter->gate_active = false;
-    int value = filtered_value(filter, filter->raw_value);
-    int centered = value - filter->center;
-    int sign = sign_of(centered);
-
-    if (sign == 0) {
-        filter->gates_discarded++;
-        filter->neutral_since_ns = now_ns;
-        result = emit_if_changed(filter, filter->center);
-        result.gate_discarded = true;
-        return result;
-    }
-
-    filter->stable_sign = sign;
-    filter->peak_magnitude = abs(centered);
-    filter->neutral_since_ns = 0;
-    filter->gates_committed++;
-    result = emit_if_changed(filter, value);
-    result.gate_committed = true;
-    return result;
+    return accept_direction(filter, filter->phase == FILTER_GATED
+                                        ? FILTER_GATE_COMMITTED
+                                        : FILTER_SNAP_COMMITTED);
 }
 
 uint64_t axis_filter_deadline(const struct axis_filter *filter)
 {
-    if (filter->snap_active) {
-        return filter->snap_oscillated
-            ? filter->snap_hard_deadline_ns
-            : filter->snap_partial_deadline_ns;
-    }
-    return filter->gate_active ? filter->gate_deadline_ns : 0;
+    return filter->phase == FILTER_PASSING ? 0 : filter->hold_deadline_ns;
 }
