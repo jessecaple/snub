@@ -17,11 +17,11 @@ Stop the service if it's installed, close any game, connect the controller,
 and run:
 
 ```bash
-make test && make
-./run.sh
+make test all
+./snub
 ```
 
-If opening the controller is denied, use `sudo ./run.sh` or install the udev
+If opening the controller is denied, use `sudo ./snub` or install the udev
 rule below.
 
 ## Install
@@ -30,15 +30,11 @@ rule below.
 ./install.sh
 ```
 
-This builds and tests SNUB, copies it to `~/.local/libexec/snub`, installs a
-udev rule with sudo, and starts the systemd user service `snub.service`. The
-service waits for the controller and restarts after a disconnect.
-`./uninstall.sh` reverses it and keeps your settings.
+`./install.sh` builds and tests SNUB, copies it to `~/.local/libexec/snub`, installs a udev rule, and starts the systemd user service `snub.service`. It asks for `sudo` only when the rule is new or has changed.
 
-For Bluetooth, connect the controller over Bluetooth before installing, then
-turn it off and on once afterward. Fedora doesn't give the desktop user access
-to its Bluetooth event node, so the rule grants it for that controller's
-address. Run `./install.sh` again after pairing a different one.
+The service waits until the controller connects and starts again after a disconnect. `./uninstall.sh` removes everything except your settings.
+
+For Bluetooth, connect the controller over Bluetooth during the first install, then turn it off and on once afterward. Fedora blocks desktop users from reading Bluetooth input devices, so the udev rule allows access for that controller's address. Later installs keep that address even when the controller is off. After pairing a different controller, connect it and run `./install.sh` again.
 
 ## Settings
 
